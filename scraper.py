@@ -3,6 +3,7 @@
 Usage:
     python scraper.py                                   # all categories from config.py
     python scraper.py --categories mouse --products 1 --pages 1   # quick test
+    python scraper.py --daily                           # new reviews since the last run
 """
 from __future__ import annotations
 
@@ -54,14 +55,40 @@ def goto(page: Page, url: str) -> None:
 
 
 # ---------- state ----------
-def load_progress() -> set[str]:
+def today() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def load_progress(daily: bool) -> set[str]:
+    """Full run: one list kept until everything is done.
+    Daily run: the list only counts for today, so each new day starts over."""
+    if daily:
+        if config.DAILY_PROGRESS_FILE.exists():
+            state = json.loads(config.DAILY_PROGRESS_FILE.read_text(encoding="utf-8"))
+            if state.get("date") == today():
+                return set(state["done"])
+        return set()
     if config.PROGRESS_FILE.exists():
         return set(json.loads(config.PROGRESS_FILE.read_text(encoding="utf-8")))
     return set()
 
 
-def save_progress(done: set[str]) -> None:
-    config.PROGRESS_FILE.write_text(json.dumps(sorted(done), indent=0), encoding="utf-8")
+def save_progress(done: set[str], daily: bool) -> None:
+    if daily:
+        state = {"date": today(), "done": sorted(done)}
+        config.DAILY_PROGRESS_FILE.write_text(json.dumps(state, indent=0), encoding="utf-8")
+    else:
+        config.PROGRESS_FILE.write_text(json.dumps(sorted(done), indent=0), encoding="utf-8")
+
+
+def load_asin_cache() -> dict[str, list[str]]:
+    if config.ASINS_FILE.exists():
+        return json.loads(config.ASINS_FILE.read_text(encoding="utf-8"))
+    return {}
+
+
+def save_asin_cache(cache: dict[str, list[str]]) -> None:
+    config.ASINS_FILE.write_text(json.dumps(cache, indent=1), encoding="utf-8")
 
 
 def load_seen_ids() -> set[str]:
@@ -155,9 +182,11 @@ def parse_review(card: Locator, product: dict, star_filter: str) -> dict:
     }
 
 
-def scrape_reviews(page: Page, product: dict, star_filter: str, max_pages: int, seen: set[str]) -> int:
+def scrape_reviews(page: Page, product: dict, star_filter: str, max_pages: int, seen: set[str],
+                   stop_when_no_new: bool = False) -> int:
     """Open the review list once, then click "Load more reviews" up to max_pages-1 times
-    (one "page" = one batch of ~10 reviews)."""
+    (one "page" = one batch of ~10 reviews). Reviews are sorted newest first, so with
+    stop_when_no_new it stops at the first batch that holds only reviews we already have."""
     asin, total, offset = product["asin"], 0, 0
     url = (f"{config.BASE_URL}/product-reviews/{asin}"
            f"?filterByStar={star_filter}&sortBy=recent&reviewerType=all_reviews")
@@ -179,7 +208,7 @@ def scrape_reviews(page: Page, product: dict, star_filter: str, max_pages: int, 
         append_rows(rows)
         total += len(rows)
         log.info("  %s %s batch %d: +%d reviews", asin, star_filter, n, len(rows))
-        if n == max_pages or not cards:
+        if n == max_pages or not cards or (stop_when_no_new and not rows):
             break
         more = page.locator(S.LOAD_MORE).first
         if more.count() == 0 or not more.is_visible():
@@ -205,16 +234,28 @@ def export_csv() -> None:
     out = config.DATA_DIR / f"amazon_reviews_{datetime.now():%Y%m%d}.csv"
     df.to_csv(out, index=False, encoding="utf-8", quoting=csv.QUOTE_ALL)
     log.info("Wrote %d reviews (%d products) to %s", len(df), df["asin"].nunique(), out)
+    # Reviews collected today only, for appending to the Databricks table.
+    new = df[df["scraped_at"].astype(str).str[:10] == datetime.now(timezone.utc).strftime("%Y-%m-%d")]
+    if len(new):
+        out_new = config.DATA_DIR / f"amazon_reviews_new_{datetime.now():%Y%m%d}.csv"
+        new.to_csv(out_new, index=False, encoding="utf-8", quoting=csv.QUOTE_ALL)
+        log.info("Wrote %d reviews collected today to %s", len(new), out_new)
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Scrape Amazon.in reviews")
     ap.add_argument("--categories", nargs="+", default=config.CATEGORIES)
     ap.add_argument("--products", type=int, default=config.PRODUCTS_PER_CATEGORY)
-    ap.add_argument("--pages", type=int, default=config.MAX_PAGES_PER_FILTER)
-    ap.add_argument("--stars", nargs="+", default=config.STAR_FILTERS)
+    ap.add_argument("--pages", type=int)
+    ap.add_argument("--stars", nargs="+")
+    ap.add_argument("--daily", action="store_true",
+                    help="collect only reviews posted since the last run, for the saved products")
     ap.add_argument("--export-only", action="store_true", help="just rebuild the CSV from collected data")
     args = ap.parse_args()
+    if args.pages is None:
+        args.pages = config.DAILY_MAX_PAGES if args.daily else config.MAX_PAGES_PER_FILTER
+    if args.stars is None:
+        args.stars = config.DAILY_STAR_FILTERS if args.daily else config.STAR_FILTERS
 
     config.DATA_DIR.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
@@ -227,7 +268,7 @@ def main() -> None:
     if not config.AUTH_FILE.exists():
         raise SystemExit("No saved login. Run:  python login.py")
 
-    done, seen = load_progress(), load_seen_ids()
+    done, seen, asin_cache = load_progress(args.daily), load_seen_ids(), load_asin_cache()
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=config.HEADLESS)
         context = browser.new_context(storage_state=str(config.AUTH_FILE), locale="en-IN",
@@ -235,11 +276,20 @@ def main() -> None:
         page = context.new_page()
         try:
             for category in args.categories:
-                try:
-                    asins = search_asins(page, category, args.products)
-                except Exception as e:
-                    log.error("Search failed for '%s': %s", category, e)
-                    continue
+                # Search results change from day to day, so reuse the products picked on the
+                # first run; otherwise a resumed run would scrape a different set of products.
+                cached = asin_cache.get(category, [])
+                if len(cached) >= args.products:
+                    asins = cached[:args.products]
+                    log.info("'%s': using %d saved products", category, len(asins))
+                else:
+                    try:
+                        asins = search_asins(page, category, args.products)
+                    except Exception as e:
+                        log.error("Search failed for '%s': %s", category, e)
+                        continue
+                    asin_cache[category] = asins
+                    save_asin_cache(asin_cache)
                 for asin in asins:
                     todo = [s for s in args.stars if f"{asin}|{s}" not in done]
                     if not todo:
@@ -254,9 +304,10 @@ def main() -> None:
                     for star in todo:
                         pause()
                         try:
-                            scrape_reviews(page, product, star, args.pages, seen)
+                            scrape_reviews(page, product, star, args.pages, seen,
+                                           stop_when_no_new=args.daily)
                             done.add(f"{asin}|{star}")
-                            save_progress(done)
+                            save_progress(done, args.daily)
                         except Exception as e:
                             log.error("Reviews failed for %s %s: %s", asin, star, e)
         except KeyboardInterrupt:
