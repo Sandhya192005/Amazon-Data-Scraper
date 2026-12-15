@@ -225,19 +225,36 @@ def scrape_reviews(page: Page, product: dict, star_filter: str, max_pages: int, 
     return total
 
 
+def file_number() -> int:
+    """One number per day: amazon_full_reviews_001.csv, 002, ... If today's files already exist
+    (a stopped and resumed run), reuse their number so the same day never makes extra files."""
+    nums = {}
+    for f in config.DATA_DIR.glob("amazon_full_reviews_*.csv"):
+        m = re.fullmatch(r"amazon_full_reviews_(\d+)\.csv", f.name)
+        if m:
+            nums[int(m.group(1))] = datetime.fromtimestamp(f.stat().st_mtime).date()
+    if not nums:
+        return 1
+    last = max(nums)
+    return last if nums[last] == datetime.now().date() else last + 1
+
+
 def export_csv() -> None:
+    """Write amazon_full_reviews_NNN.csv (everything collected so far) and amazon_today_review_NNN.csv
+    (only the reviews collected today, for appending to the Databricks table)."""
     if not config.JSONL_FILE.exists():
         log.warning("No data collected yet.")
         return
     df = pd.read_json(config.JSONL_FILE, lines=True, dtype=False)
     df = df.drop_duplicates(subset="review_id")
-    out = config.DATA_DIR / f"amazon_reviews_{datetime.now():%Y%m%d}.csv"
+    n = file_number()
+    out = config.DATA_DIR / f"amazon_full_reviews_{n:03d}.csv"
     df.to_csv(out, index=False, encoding="utf-8", quoting=csv.QUOTE_ALL)
     log.info("Wrote %d reviews (%d products) to %s", len(df), df["asin"].nunique(), out)
-    # Reviews collected today only, for appending to the Databricks table.
-    new = df[df["scraped_at"].astype(str).str[:10] == datetime.now(timezone.utc).strftime("%Y-%m-%d")]
+    local_day = pd.to_datetime(df["scraped_at"], utc=True).dt.tz_convert(datetime.now().astimezone().tzinfo).dt.date
+    new = df[local_day == datetime.now().date()]
     if len(new):
-        out_new = config.DATA_DIR / f"amazon_reviews_new_{datetime.now():%Y%m%d}.csv"
+        out_new = config.DATA_DIR / f"amazon_today_review_{n:03d}.csv"
         new.to_csv(out_new, index=False, encoding="utf-8", quoting=csv.QUOTE_ALL)
         log.info("Wrote %d reviews collected today to %s", len(new), out_new)
 

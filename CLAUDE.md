@@ -35,8 +35,8 @@ There are no tests, linter or build step. Verify changes with the quick smoke-te
 - `progress.json` — list of completed `"<asin>|<star_filter>"` keys; a unit is marked done only after its reviews finish, so re-running resumes and skips finished units.
 - `asins.json` — products chosen per category on the first search, reused on later runs (Amazon search results change daily, so re-searching would resume onto different products). Delete a category's entry to re-pick its products.
 - Dedup is by `review_id`, both at scrape time (seen set loaded from the JSONL) and at export.
-- `amazon_reviews_new_<YYYYMMDD>.csv` — rows whose `scraped_at` (UTC) date is today, written by the same export.
-- `amazon_reviews_<YYYYMMDD>.csv` — produced by `export_csv()` from the JSONL (QUOTE_ALL, UTF-8) at the end of every run, including Ctrl+C. Databricks reads it with `header`, `multiLine` and `escape='"'` options; keep the CSV format compatible with that.
+- `amazon_today_review_<NNN>.csv` — rows whose `scraped_at` falls on today's local date, written by the same export.
+- `amazon_full_reviews_<NNN>.csv` — produced by `export_csv()` from the JSONL (QUOTE_ALL, UTF-8) at the end of every run, including Ctrl+C. `file_number()` gives one number per day: it reuses the newest number if that file was written today, else adds 1. Databricks reads it with `header`, `multiLine` and `escape='"'` options; keep the CSV format compatible with that.
 - `scrape.log` — run log.
 
 `auth/state.json` holds the logged-in Amazon session (refreshed at the end of each run); never commit or print it.

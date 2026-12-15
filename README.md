@@ -28,8 +28,9 @@ It also refreshes price and rating. A stopped daily run resumes the same day fro
 If Amazon shows a CAPTCHA or sign-in page, the script pauses. Handle it in the browser, then press Enter.
 
 ## Output
-- `data/raw/amazon_reviews_<date>.csv`: every review collected so far.
-- `data/raw/amazon_reviews_new_<date>.csv`: only reviews collected that day (append these to Databricks).
+Each day gets the next number (001, 002, ...); a stopped and resumed run on the same day reuses that day's number.
+- `data/raw/amazon_full_reviews_<NNN>.csv`: every review collected so far.
+- `data/raw/amazon_today_review_<NNN>.csv`: only reviews collected that day (append these to Databricks).
 
 Columns:
 | column | notes |
